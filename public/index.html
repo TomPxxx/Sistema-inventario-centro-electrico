@@ -1003,7 +1003,7 @@
                     <span class="material-symbols-outlined text-sm">upload_file</span>
                     <span data-i18n="btn_upload_sql">Subir Copia</span>
                   </button>
-                  <button type="button" onclick="syncWithNeon()" class="text-xs font-mono px-3 py-1.5 rounded-lg bg-sky-100 hover:bg-sky-200 text-sky-950 border-2 border-sky-600 dark:bg-cyan-950/40 dark:hover:bg-cyan-900/50 dark:text-cyan-300 dark:border-cyan-500/40 font-bold flex items-center gap-1.5 transition-all shadow-sm" title="Sincronizar base de datos Docker con NEON en la nube">
+                  <button id="btnSyncNeonToolbar" type="button" onclick="syncWithNeon()" class="text-xs font-mono px-3 py-1.5 rounded-lg bg-sky-100 hover:bg-sky-200 text-sky-950 border-2 border-sky-600 dark:bg-cyan-950/40 dark:hover:bg-cyan-900/50 dark:text-cyan-300 dark:border-cyan-500/40 font-bold flex items-center gap-1.5 transition-all shadow-sm" title="Sincronizar con la nube">
                     <span class="material-symbols-outlined text-sm">cloud_sync</span>
                     <span data-i18n="btn_sync_neon">Sincronizar Nube</span>
                   </button>
@@ -1022,7 +1022,7 @@
 
             <div class="p-4 border-b border-outline-variant/30 flex flex-col gap-4">
               <!-- Buscador de Productos -->
-              <div class="relative w-full max-w-2xl flex items-center gap-2">
+              <div class="relative w-full max-w-4xl flex flex-wrap sm:flex-nowrap items-center gap-2">
                 <button type="button" id="btnAdminBackToCategories" onclick="filterAdminCategory(null)" class="hidden px-2.5 py-2.5 bg-white dark:bg-surface-container hover:bg-slate-100 text-on-surface rounded-lg border-2 border-slate-300 dark:border-outline-variant/60 transition-colors shadow-sm" title="Volver a Categorías">
                   <span class="material-symbols-outlined text-[18px] align-middle">arrow_back</span>
                 </button>
@@ -1034,28 +1034,45 @@
                   <span class="material-symbols-outlined text-[18px]">barcode_scanner</span>
                   <span class="hidden sm:inline" data-i18n="btn_scan">Escanear</span>
                 </button>
+                <button type="button" id="btnAdminBrandFilter" onclick="openAdminBrandFilterModal()" class="px-3 py-2.5 bg-white dark:bg-surface-container hover:bg-emerald-50 dark:hover:bg-surface-container-high text-slate-800 dark:text-on-surface rounded-lg border-2 border-slate-300 dark:border-outline-variant/60 font-mono text-xs font-bold flex items-center gap-1.5 shadow-sm shrink-0 transition-all" title="Filtrar por una o varias marcas">
+                  <span class="material-symbols-outlined text-[18px] text-primary">sell</span>
+                  <span id="btnAdminBrandFilterLabel">Marcas</span>
+                </button>
                 <button type="button" id="btnAdminEditCurrentCategory" onclick="editCurrentFilteredCategory()" class="hidden px-3 py-2.5 bg-primary/15 hover:bg-primary text-primary hover:text-on-primary rounded-lg border border-primary/50 font-mono text-xs font-bold flex items-center gap-1 shadow-sm shrink-0 transition-all" title="Editar nombre, descripción o imagen de esta categoría">
                   <span class="material-symbols-outlined text-[16px]">edit</span>
                   <span class="hidden sm:inline">Editar Categoría</span>
                 </button>
               </div>
 
-              <!-- Filtro de Sedes -->
-              <div class="flex items-center gap-2 overflow-x-auto" id="adminSedeTabs">
-                <button type="button" onclick="filterAdminTable('ALL')" class="px-3.5 py-1.5 rounded-lg bg-primary text-white border-2 border-emerald-700 font-mono text-xs font-bold transition-all shadow-md" data-i18n="tab_all">Todas</button>
-                <button type="button" onclick="filterAdminTable(1)" class="px-3 py-1.5 rounded-lg bg-white dark:bg-surface-container-high text-slate-700 dark:text-on-surface hover:border-slate-500 border-2 border-slate-300 dark:border-outline-variant/60 font-mono text-xs font-bold transition-all shadow-sm">Centro EP</button>
-                <button type="button" onclick="filterAdminTable(2)" class="px-3 py-1.5 rounded-lg bg-white dark:bg-surface-container-high text-slate-700 dark:text-on-surface hover:border-slate-500 border-2 border-slate-300 dark:border-outline-variant/60 font-mono text-xs font-bold transition-all shadow-sm flex items-center gap-1.5">
-                  <img src="./assets/images/sede-ep1.png" class="w-4 h-4 rounded-sm object-cover" alt="EP1">
-                  EP1
-                </button>
-                <button type="button" onclick="filterAdminTable(3)" class="px-3 py-1.5 rounded-lg bg-white dark:bg-surface-container-high text-slate-700 dark:text-on-surface hover:border-slate-500 border-2 border-slate-300 dark:border-outline-variant/60 font-mono text-xs font-bold transition-all shadow-sm flex items-center gap-1.5">
-                  <img src="./assets/images/sede-ep3.png" class="w-4 h-4 rounded-sm object-cover" alt="EP3" onerror="this.style.display='none'">
-                  EP3
-                </button>
-                <button type="button" onclick="filterAdminTable(4)" class="px-3 py-1.5 rounded-lg bg-white dark:bg-surface-container-high text-slate-700 dark:text-on-surface hover:border-slate-500 border-2 border-slate-300 dark:border-outline-variant/60 font-mono text-xs font-bold transition-all shadow-sm flex items-center gap-1.5">
-                  <img src="./assets/images/sede-ep6.png" class="w-4 h-4 rounded-sm object-cover" alt="EP6" onerror="this.style.display='none'">
-                  EP6
-                </button>
+              <!-- Chips de Marcas Seleccionadas (visible solo cuando hay marcas activas) -->
+              <div id="adminSelectedBrandsBar" class="hidden flex flex-wrap items-center gap-2"></div>
+
+              <!-- Filtro de Sedes y Switch de Stock 0 -->
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <div class="flex items-center gap-2 overflow-x-auto" id="adminSedeTabs">
+                  <button type="button" data-sede-tab="ALL" onclick="filterAdminTable('ALL')" class="px-3.5 py-1.5 rounded-lg bg-primary text-white border-2 border-emerald-700 font-mono text-xs font-bold transition-all shadow-md" data-i18n="tab_all">Todas</button>
+                  <button type="button" data-sede-tab="1" onclick="filterAdminTable(1)" class="px-3 py-1.5 rounded-lg bg-white dark:bg-surface-container-high text-slate-700 dark:text-on-surface hover:border-slate-500 border-2 border-slate-300 dark:border-outline-variant/60 font-mono text-xs font-bold transition-all shadow-sm">Centro EP</button>
+                  <button type="button" data-sede-tab="2" onclick="filterAdminTable(2)" class="px-3 py-1.5 rounded-lg bg-white dark:bg-surface-container-high text-slate-700 dark:text-on-surface hover:border-slate-500 border-2 border-slate-300 dark:border-outline-variant/60 font-mono text-xs font-bold transition-all shadow-sm flex items-center gap-1.5">
+                    <img src="./assets/images/sede-ep1.png" class="w-4 h-4 rounded-sm object-cover" alt="EP1">
+                    EP1
+                  </button>
+                  <button type="button" data-sede-tab="3" onclick="filterAdminTable(3)" class="px-3 py-1.5 rounded-lg bg-white dark:bg-surface-container-high text-slate-700 dark:text-on-surface hover:border-slate-500 border-2 border-slate-300 dark:border-outline-variant/60 font-mono text-xs font-bold transition-all shadow-sm flex items-center gap-1.5">
+                    <img src="./assets/images/sede-ep3.png" class="w-4 h-4 rounded-sm object-cover" alt="EP3" onerror="this.style.display='none'">
+                    EP3
+                  </button>
+                  <button type="button" data-sede-tab="4" onclick="filterAdminTable(4)" class="px-3 py-1.5 rounded-lg bg-white dark:bg-surface-container-high text-slate-700 dark:text-on-surface hover:border-slate-500 border-2 border-slate-300 dark:border-outline-variant/60 font-mono text-xs font-bold transition-all shadow-sm flex items-center gap-1.5">
+                    <img src="./assets/images/sede-ep6.png" class="w-4 h-4 rounded-sm object-cover" alt="EP6" onerror="this.style.display='none'">
+                    EP6
+                  </button>
+                </div>
+
+                <div id="adminSedeControlsWrap" class="hidden flex items-center gap-2.5 flex-wrap">
+                  <span id="adminSedeSummaryBadge" class="px-2.5 py-1 rounded-lg bg-primary/15 text-primary border border-primary/40 font-mono text-[11px] font-bold"></span>
+                  <label class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-surface-container-low border border-outline-variant/40 text-xs font-mono text-on-surface cursor-pointer select-none hover:border-primary/50 transition-colors" title="Mostrar también productos habilitados en esta sede que tienen 0 existencias">
+                    <input type="checkbox" id="chkAdminIncludeZeroStock" onchange="toggleAdminIncludeZeroStock(this.checked)" class="accent-emerald-500 rounded cursor-pointer" />
+                    <span>Incluir stock en 0</span>
+                  </label>
+                </div>
               </div>
             </div>
 
@@ -1283,6 +1300,11 @@
               </button>
             </div>
           </div>
+        </div>
+
+        <div>
+          <label class="text-outline uppercase block mb-1" data-i18n="lbl_brand">Marca / Fabricante</label>
+          <input id="newProdMarca" placeholder="Ej: Centelsa, Procables, Chint, Schneider..." class="w-full bg-surface-container-low text-on-surface p-2 rounded border border-outline-variant/40 font-sans"/>
         </div>
 
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -2757,6 +2779,60 @@
     </div>
   </div>
 
+  <!-- ========================================================================= -->
+  <!-- MODAL: FILTRO MULTI-SELECCIÓN POR MARCAS (ADMIN) -->
+  <!-- ========================================================================= -->
+  <div id="adminBrandFilterModal" class="hidden fixed inset-0 z-[85] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="w-full max-w-2xl max-h-[88vh] bg-surface-container rounded-2xl border border-primary/50 shadow-2xl flex flex-col overflow-hidden">
+      <div class="p-4 border-b border-outline-variant/30 bg-surface-container-low flex items-center justify-between gap-3">
+        <div class="flex items-center gap-2.5">
+          <div class="w-9 h-9 rounded-xl bg-primary/15 text-primary flex items-center justify-center shrink-0">
+            <span class="material-symbols-outlined text-xl">sell</span>
+          </div>
+          <div>
+            <h3 class="font-headline font-bold text-base text-on-surface">Filtrar Inventario por Marcas</h3>
+            <span id="brandFilterSedeContext" class="text-[11px] font-mono text-primary">Mostrando todas las sedes</span>
+          </div>
+        </div>
+        <button type="button" onclick="closeAdminBrandFilterModal()" class="text-outline hover:text-error transition-colors">
+          <span class="material-symbols-outlined text-xl">close</span>
+        </button>
+      </div>
+
+      <div class="p-4 border-b border-outline-variant/30 space-y-3 bg-surface-container-lowest">
+        <div class="relative">
+          <span class="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-outline text-[18px]">search</span>
+          <input type="text" id="brandFilterSearchInput" oninput="renderAdminBrandFilterOptions()" placeholder="Buscar marca (ej: Centelsa, Chint, Schneider, Enerlux...)" class="w-full bg-surface-container text-on-surface pl-10 pr-4 py-2 rounded-lg border border-outline-variant/50 focus:border-primary focus:outline-none text-xs font-sans" />
+        </div>
+        <div class="flex items-center justify-between gap-2 flex-wrap text-xs font-mono">
+          <span id="brandFilterSelectedCount" class="text-primary font-bold">0 marca(s) seleccionada(s)</span>
+          <div class="flex items-center gap-2">
+            <button type="button" onclick="selectAllVisibleBrandsInModal()" class="px-2.5 py-1 rounded bg-surface-container hover:bg-surface-container-high text-on-surface border border-outline-variant/40 text-[11px] font-bold transition-colors">
+              Seleccionar visibles
+            </button>
+            <button type="button" onclick="clearBrandsInModal()" class="px-2.5 py-1 rounded bg-error/10 hover:bg-error text-error hover:text-white border border-error/30 text-[11px] font-bold transition-colors">
+              Limpiar selección
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div id="brandFilterOptionsList" class="p-4 overflow-y-auto flex-1 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+        <!-- Generado dinámicamente por renderAdminBrandFilterOptions() -->
+      </div>
+
+      <div class="p-4 border-t border-outline-variant/30 bg-surface-container-low flex items-center justify-end gap-2.5">
+        <button type="button" onclick="closeAdminBrandFilterModal()" class="px-4 py-2 rounded-lg bg-surface-container hover:bg-surface-container-high text-on-surface border border-outline-variant/40 font-mono text-xs font-bold transition-colors">
+          Cancelar
+        </button>
+        <button type="button" id="btnApplyBrandFilter" onclick="applyAdminBrandFilter()" class="px-4 py-2 rounded-lg bg-primary hover:bg-emerald-500 text-on-primary font-headline font-bold text-xs uppercase shadow-md transition-all flex items-center gap-1.5">
+          <span class="material-symbols-outlined text-sm">filter_alt</span>
+          <span>Ver Resultados por Marca</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
   <script src="./js/html5-qrcode.min.js?v=26"></script>
 
   <script>
@@ -2785,14 +2861,14 @@
   </script>
 
   <script src="/socket.io/socket.io.js"></script>
-  <script type="module" src="./js/passwordPolicy.js?v=31"></script>
-  <script src="./js/i18n.js?v=31"></script>
-  <script src="./js/app.js?v=31"></script>
+  <script type="module" src="./js/passwordPolicy.js?v=32"></script>
+  <script src="./js/i18n.js?v=32"></script>
+  <script src="./js/app.js?v=32"></script>
   <!-- Registro PWA Service Worker -->
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('/service-worker.js?v=31')
+        navigator.serviceWorker.register('/service-worker.js?v=32')
           .then(registration => {
             registration.update();
             console.log('ServiceWorker registrado con éxito con el scope: ', registration.scope);

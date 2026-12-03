@@ -930,6 +930,10 @@ export const deleteUser = async (req, res) => {
     // 3. Eliminar usuario de la base de datos preservando integridad referencial
     await UserRepository.deleteUserById(targetUserId, req.user.id);
 
+    if (req.app.get('io')) {
+      req.app.get('io').emit('usuario_eliminado', { userId: targetUserId, username: targetUser.username });
+    }
+
     // 4. Registrar en auditoría
     await AuditRepository.logAction(
       req.user.id,

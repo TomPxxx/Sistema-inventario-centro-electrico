@@ -17,10 +17,17 @@ window.addEventListener('offline', () => {
 const originalFetch = window.fetch;
 window.fetch = async function(...args) {
   let [resource, fetchConfig] = args;
-  if (typeof resource === 'string' && resource.startsWith('/api') && typeof currentToken !== 'undefined' && currentToken) {
+  if (typeof resource === 'string' && resource.startsWith('/api')) {
     fetchConfig = fetchConfig || {};
+    fetchConfig.credentials = 'include';
+    fetchConfig.cache = 'no-store';
     fetchConfig.headers = fetchConfig.headers || {};
-    if (!fetchConfig.headers['Authorization'] && !fetchConfig.headers.Authorization) {
+    const authVal = fetchConfig.headers['Authorization'] || fetchConfig.headers.Authorization;
+    if (authVal === 'Bearer undefined' || authVal === 'Bearer null') {
+      delete fetchConfig.headers['Authorization'];
+      delete fetchConfig.headers.Authorization;
+    }
+    if (!fetchConfig.headers['Authorization'] && !fetchConfig.headers.Authorization && typeof currentToken === 'string' && currentToken.length > 10) {
       fetchConfig.headers['Authorization'] = `Bearer ${currentToken}`;
     }
     args = [resource, fetchConfig];
@@ -42,7 +49,7 @@ window.fetch = async function(...args) {
           
           // PWA: Limpiar caché de la API por seguridad (RBAC)
           if ('caches' in window) {
-            caches.delete('inventario-api-v1').catch(console.error);
+            caches.keys().then(keys => keys.filter(k => k.startsWith('inventario-api-')).forEach(k => caches.delete(k))).catch(console.error);
           }
 
           document.getElementById('appSection').classList.add('hidden');
@@ -189,6 +196,13 @@ function initSocketConnection() {
         }));
         renderAdminUsersTable(adminUsersCache);
       }
+    }
+  });
+
+  globalSocket.on('usuario_eliminado', (data) => {
+    if (data?.userId && Array.isArray(adminUsersCache) && adminUsersCache.length > 0) {
+      adminUsersCache = adminUsersCache.filter((u) => Number(u.id) !== Number(data.userId));
+      renderAdminUsersTable(adminUsersCache);
     }
   });
 
@@ -483,11 +497,18 @@ function hideAuthAlert() {
 async function checkDatabaseHealth() {
   const dot = document.getElementById('dbDot');
   const text = document.getElementById('dbStatusText');
-  if (!dot || !text) return;
 
   try {
     const res = await fetch(`${API_BASE}/health`);
     const data = await res.json();
+
+    window.isCloudMode = Boolean(data.isCloudMode || (window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1'));
+    const syncNeonBtn = document.getElementById('btnSyncNeonToolbar');
+    if (syncNeonBtn) {
+      syncNeonBtn.classList.toggle('hidden', window.isCloudMode);
+    }
+
+    if (!dot || !text) return;
 
     if (res.ok && data.database === 'Connected') {
       dot.className = 'w-2 h-2 rounded-full bg-primary animate-pulse';
@@ -1360,7 +1381,8 @@ function launchSoftwareView(user) {
     document.getElementById('appHeaderSedeSub').textContent = 'Red Central Grupo Eléctrico';
   }
 
-  // Cargar datos reales de MySQL
+  // Cargar datos reales y verificar modo nube/local
+  checkDatabaseHealth();
   loadRealInventory();
 
   // Registrar presencia en Socket.IO
@@ -1397,27 +1419,303 @@ function renderActiveView() {
 }
 
 let currentAdminSedeFilter = 'ALL';
+let currentAdminIncludeZeroStock = false;
 let currentAdminSearchFilter = '';
 let currentAdminCategoryFilter = null;
+let currentAdminSelectedBrands = [];
+let pendingModalBrandsSet = new Set();
 let currentAdminPage = 1;
 const adminPageSize = 50;
 
 let currentEncargadoPage = 1;
 const encargadoPageSize = 50;
 
+const ADMIN_SEDE_NAMES = {
+  1: 'Centro Eléctrico EP',
+  2: 'Centro Eléctrico EP1',
+  3: 'Grupo Eléctrico EP3',
+  4: 'EP6 Ecoiluminación'
+};
+const ADMIN_SEDE_SHORT = {
+  1: 'Centro EP',
+  2: 'EP1',
+  3: 'EP3',
+  4: 'EP6'
+};
+const NO_BRAND_KEY = '__NO_BRAND__';
+
+function escapeHtmlSafe(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function getProductBrandKey(product) {
+  const m = (product?.marca || '').trim();
+  return m ? m : NO_BRAND_KEY;
+}
+
+function getBrandDisplayLabel(brandKey) {
+  return brandKey === NO_BRAND_KEY ? 'Sin marca asignada' : brandKey;
+}
+
+function doesProductMatchAdminSede(product, includeZero = currentAdminIncludeZeroStock) {
+  if (currentAdminSedeFilter === 'ALL') return true;
+  const sObj = product?.sedes?.[currentAdminSedeFilter];
+  if (!sObj) return false;
+  if (sObj.disponible === false) return false;
+  if (!includeZero) {
+    return (parseFloat(sObj.stock_actual) || 0) > 0;
+  }
+  return true;
+}
+
+function updateAdminSedeTabsUI() {
+  const tabsWrap = document.getElementById('adminSedeTabs');
+  if (tabsWrap) {
+    tabsWrap.querySelectorAll('button[data-sede-tab]').forEach(btn => {
+      const tabKey = btn.getAttribute('data-sede-tab');
+      const isActive = String(tabKey) === String(currentAdminSedeFilter);
+      const hasImg = Boolean(btn.querySelector('img'));
+      const flexExtra = hasImg ? ' flex items-center gap-1.5' : '';
+      if (isActive) {
+        btn.className = `px-3.5 py-1.5 rounded-lg bg-primary text-white border-2 border-emerald-700 font-mono text-xs font-bold transition-all shadow-md${flexExtra}`;
+      } else {
+        btn.className = `px-3 py-1.5 rounded-lg bg-white dark:bg-surface-container-high text-slate-700 dark:text-on-surface hover:border-slate-500 border-2 border-slate-300 dark:border-outline-variant/60 font-mono text-xs font-bold transition-all shadow-sm${flexExtra}`;
+      }
+    });
+  }
+
+  const controlsWrap = document.getElementById('adminSedeControlsWrap');
+  const summaryBadge = document.getElementById('adminSedeSummaryBadge');
+  const chkZero = document.getElementById('chkAdminIncludeZeroStock');
+
+  if (controlsWrap) {
+    controlsWrap.classList.toggle('hidden', currentAdminSedeFilter === 'ALL');
+  }
+  if (chkZero) {
+    chkZero.checked = currentAdminIncludeZeroStock;
+  }
+  if (summaryBadge && currentAdminSedeFilter !== 'ALL') {
+    const sedeProducts = (liveProducts || []).filter(p => doesProductMatchAdminSede(p));
+    const totalUnits = sedeProducts.reduce((sum, p) => sum + (parseFloat(p.sedes?.[currentAdminSedeFilter]?.stock_actual) || 0), 0);
+    const shortName = ADMIN_SEDE_SHORT[currentAdminSedeFilter] || `Sede ${currentAdminSedeFilter}`;
+    summaryBadge.textContent = `${shortName}: ${sedeProducts.length} prod. · ${Number(totalUnits.toFixed(2)).toLocaleString()} un.`;
+  }
+}
+
+window.toggleAdminIncludeZeroStock = function(checked) {
+  currentAdminIncludeZeroStock = Boolean(checked);
+  currentAdminPage = 1;
+  renderAdminView();
+};
+
+function updateAdminBrandFilterUI() {
+  const btn = document.getElementById('btnAdminBrandFilter');
+  const label = document.getElementById('btnAdminBrandFilterLabel');
+  const bar = document.getElementById('adminSelectedBrandsBar');
+  const count = currentAdminSelectedBrands.length;
+
+  if (btn && label) {
+    if (count > 0) {
+      btn.className = 'px-3 py-2.5 bg-primary text-on-primary hover:bg-emerald-500 rounded-lg border-2 border-emerald-700 font-mono text-xs font-bold flex items-center gap-1.5 shadow-md shrink-0 transition-all';
+      label.textContent = `Marcas (${count})`;
+      const iconEl = btn.querySelector('.material-symbols-outlined');
+      if (iconEl) iconEl.className = 'material-symbols-outlined text-[18px] text-on-primary';
+    } else {
+      btn.className = 'px-3 py-2.5 bg-white dark:bg-surface-container hover:bg-emerald-50 dark:hover:bg-surface-container-high text-slate-800 dark:text-on-surface rounded-lg border-2 border-slate-300 dark:border-outline-variant/60 font-mono text-xs font-bold flex items-center gap-1.5 shadow-sm shrink-0 transition-all';
+      label.textContent = 'Marcas';
+      const iconEl = btn.querySelector('.material-symbols-outlined');
+      if (iconEl) iconEl.className = 'material-symbols-outlined text-[18px] text-primary';
+    }
+  }
+
+  if (bar) {
+    if (count === 0) {
+      bar.classList.add('hidden');
+      bar.innerHTML = '';
+    } else {
+      bar.classList.remove('hidden');
+      const chipsHtml = currentAdminSelectedBrands.map(bKey => {
+        const enc = encodeURIComponent(bKey);
+        return `
+          <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-primary/15 text-primary border border-primary/40 font-mono text-[11px] font-bold">
+            <span class="material-symbols-outlined text-[13px]">sell</span>
+            <span>${escapeHtmlSafe(getBrandDisplayLabel(bKey))}</span>
+            <button type="button" onclick="removeAdminBrandFilter('${enc}')" class="hover:text-error transition-colors ml-0.5 leading-none" title="Quitar marca">
+              <span class="material-symbols-outlined text-[14px] align-middle">close</span>
+            </button>
+          </span>
+        `;
+      }).join('');
+
+      bar.innerHTML = `
+        <span class="text-[11px] font-mono text-outline uppercase font-bold">Marcas activas:</span>
+        ${chipsHtml}
+        <button type="button" onclick="clearAllAdminBrandFilters()" class="px-2 py-1 rounded-lg bg-error/10 hover:bg-error text-error hover:text-white border border-error/30 font-mono text-[11px] font-bold transition-colors">
+          Limpiar marcas
+        </button>
+      `;
+    }
+  }
+}
+
+window.openAdminBrandFilterModal = function() {
+  pendingModalBrandsSet = new Set(currentAdminSelectedBrands);
+  const searchInput = document.getElementById('brandFilterSearchInput');
+  if (searchInput) searchInput.value = '';
+  const ctxEl = document.getElementById('brandFilterSedeContext');
+  if (ctxEl) {
+    if (currentAdminSedeFilter === 'ALL') {
+      ctxEl.textContent = 'Todas las sedes · Sin importar categoría';
+    } else {
+      const sName = ADMIN_SEDE_NAMES[currentAdminSedeFilter] || `Sede ${currentAdminSedeFilter}`;
+      ctxEl.textContent = `${sName}${currentAdminIncludeZeroStock ? ' (incluyendo stock 0)' : ' (solo con stock > 0)'}`;
+    }
+  }
+  renderAdminBrandFilterOptions();
+  document.getElementById('adminBrandFilterModal')?.classList.remove('hidden');
+  if (searchInput) searchInput.focus();
+};
+
+window.closeAdminBrandFilterModal = function() {
+  document.getElementById('adminBrandFilterModal')?.classList.add('hidden');
+};
+
+window.renderAdminBrandFilterOptions = function() {
+  const listEl = document.getElementById('brandFilterOptionsList');
+  const countEl = document.getElementById('brandFilterSelectedCount');
+  const applyBtn = document.getElementById('btnApplyBrandFilter');
+  if (!listEl) return;
+
+  const query = (document.getElementById('brandFilterSearchInput')?.value || '').trim().toLowerCase();
+
+  // Agregar conteos de productos y unidades por marca respetando el filtro de sede actual
+  const brandStatsMap = new Map();
+  (liveProducts || []).forEach(p => {
+    if (!doesProductMatchAdminSede(p)) return;
+    const bKey = getProductBrandKey(p);
+    if (!brandStatsMap.has(bKey)) {
+      brandStatsMap.set(bKey, { key: bKey, label: getBrandDisplayLabel(bKey), count: 0, units: 0 });
+    }
+    const stat = brandStatsMap.get(bKey);
+    stat.count += 1;
+    stat.units += currentAdminSedeFilter === 'ALL'
+      ? (parseFloat(p.total_stock) || 0)
+      : (parseFloat(p.sedes?.[currentAdminSedeFilter]?.stock_actual) || 0);
+  });
+
+  // Mantener visibles marcas ya marcadas aunque tengan 0 en la sede actual para poder desmarcarlas
+  pendingModalBrandsSet.forEach(bKey => {
+    if (!brandStatsMap.has(bKey)) {
+      brandStatsMap.set(bKey, { key: bKey, label: getBrandDisplayLabel(bKey), count: 0, units: 0 });
+    }
+  });
+
+  let brandsList = Array.from(brandStatsMap.values()).sort((a, b) => {
+    if (a.key === NO_BRAND_KEY && b.key !== NO_BRAND_KEY) return 1;
+    if (b.key === NO_BRAND_KEY && a.key !== NO_BRAND_KEY) return -1;
+    if (b.count !== a.count) return b.count - a.count;
+    return a.label.localeCompare(b.label, 'es');
+  });
+
+  if (query) {
+    brandsList = brandsList.filter(b => b.label.toLowerCase().includes(query));
+  }
+
+  if (countEl) {
+    countEl.textContent = `${pendingModalBrandsSet.size} marca(s) seleccionada(s)`;
+  }
+  if (applyBtn) {
+    applyBtn.innerHTML = pendingModalBrandsSet.size > 0
+      ? `<span class="material-symbols-outlined text-sm">filter_alt</span><span>Ver ${pendingModalBrandsSet.size} Marca(s)</span>`
+      : `<span class="material-symbols-outlined text-sm">filter_alt_off</span><span>Quitar Filtro de Marcas</span>`;
+  }
+
+  if (brandsList.length === 0) {
+    listEl.innerHTML = `<div class="col-span-full py-8 text-center text-outline text-xs font-mono">No se encontraron marcas que coincidan con "${escapeHtmlSafe(query)}".</div>`;
+    return;
+  }
+
+  listEl.innerHTML = brandsList.map(b => {
+    const isChecked = pendingModalBrandsSet.has(b.key);
+    const encKey = encodeURIComponent(b.key);
+    const unitsFormatted = Number(b.units.toFixed(2)).toLocaleString();
+    return `
+      <label data-brand-option="${encKey}" class="cursor-pointer p-3 rounded-xl border-2 transition-all flex items-center justify-between gap-2 select-none ${
+        isChecked
+          ? 'bg-primary/15 border-primary shadow-sm'
+          : 'bg-surface-container-low border-outline-variant/30 hover:border-primary/50'
+      }">
+        <div class="flex items-center gap-2.5 min-w-0">
+          <input type="checkbox" ${isChecked ? 'checked' : ''} onchange="togglePendingBrandInModal('${encKey}')" class="w-4 h-4 accent-emerald-500 rounded cursor-pointer shrink-0" />
+          <div class="min-w-0">
+            <div class="font-headline font-bold text-xs text-on-surface truncate">${escapeHtmlSafe(b.label)}</div>
+            <div class="text-[10px] font-mono text-outline">${b.count} prod. · ${unitsFormatted} un.</div>
+          </div>
+        </div>
+        <span class="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold shrink-0 ${
+          isChecked ? 'bg-primary text-on-primary' : 'bg-surface-container text-on-surface-variant'
+        }">${b.count}</span>
+      </label>
+    `;
+  }).join('');
+};
+
+window.togglePendingBrandInModal = function(encodedKey) {
+  const key = decodeURIComponent(encodedKey);
+  if (pendingModalBrandsSet.has(key)) {
+    pendingModalBrandsSet.delete(key);
+  } else {
+    pendingModalBrandsSet.add(key);
+  }
+  renderAdminBrandFilterOptions();
+};
+
+window.selectAllVisibleBrandsInModal = function() {
+  document.querySelectorAll('#brandFilterOptionsList [data-brand-option]').forEach(el => {
+    const key = decodeURIComponent(el.getAttribute('data-brand-option'));
+    pendingModalBrandsSet.add(key);
+  });
+  renderAdminBrandFilterOptions();
+};
+
+window.clearBrandsInModal = function() {
+  pendingModalBrandsSet.clear();
+  renderAdminBrandFilterOptions();
+};
+
+window.applyAdminBrandFilter = function() {
+  currentAdminSelectedBrands = Array.from(pendingModalBrandsSet);
+  if (currentAdminSelectedBrands.length > 0) {
+    // Mostrar TODOS los productos de las marcas elegidas sin restringir a una sola categoría
+    currentAdminCategoryFilter = null;
+  }
+  currentAdminPage = 1;
+  closeAdminBrandFilterModal();
+  renderAdminView();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+};
+
+window.removeAdminBrandFilter = function(encodedKey) {
+  const key = decodeURIComponent(encodedKey);
+  currentAdminSelectedBrands = currentAdminSelectedBrands.filter(b => b !== key);
+  currentAdminPage = 1;
+  renderAdminView();
+};
+
+window.clearAllAdminBrandFilters = function() {
+  currentAdminSelectedBrands = [];
+  currentAdminPage = 1;
+  renderAdminView();
+};
+
 function filterAdminTable(sedeId) {
   currentAdminSedeFilter = sedeId;
   currentAdminPage = 1;
-  
-  const tabs = document.getElementById('adminSedeTabs').querySelectorAll('button');
-  tabs.forEach(t => {
-    t.className = 'px-3 py-1.5 rounded-lg bg-white dark:bg-surface-container-high text-slate-700 dark:text-on-surface hover:border-slate-500 border-2 border-slate-300 dark:border-outline-variant/60 font-mono text-xs font-bold transition-all shadow-sm';
-  });
-  
-  if (window.event && window.event.currentTarget) {
-    window.event.currentTarget.className = 'px-3.5 py-1.5 rounded-lg bg-primary text-white border-2 border-emerald-700 font-mono text-xs font-bold transition-all shadow-md';
-  }
-  
   renderAdminView();
 }
 
@@ -1431,6 +1729,9 @@ function filterAdminCategory(categoryId) {
   currentAdminCategoryFilter = categoryId;
   currentAdminPage = 1;
   currentAdminSearchFilter = '';
+  if (categoryId === null) {
+    currentAdminSelectedBrands = [];
+  }
   const searchInput = document.getElementById('adminSearchInput');
   if (searchInput) searchInput.value = '';
   renderAdminView();
@@ -1447,13 +1748,16 @@ window.resetToMainPanel = function() {
   }
 
   // Cerrar cualquier modal abierto en el sistema
-  document.querySelectorAll('#appSection ~ .fixed.inset-0, #createProductModal, #newProductModal, #transferModal, #createCategoryModal, #editProductModal, #deleteProductModal, #networkRequestsModal, #pedirMaterialModal, #cederMaterialModal, #responderSolicitudModal, #asignarCorredorModal, #adminAtenderSolicitudModal, #adminRecepcionesModal, #detalleRecepcionModal, #auditLogsModal, #adminUsersModal, #pendingUsersModal, #barcodeScannerModal').forEach(m => {
+  document.querySelectorAll('#appSection ~ .fixed.inset-0, #createProductModal, #newProductModal, #transferModal, #createCategoryModal, #editProductModal, #deleteProductModal, #networkRequestsModal, #pedirMaterialModal, #cederMaterialModal, #responderSolicitudModal, #asignarCorredorModal, #adminAtenderSolicitudModal, #adminRecepcionesModal, #detalleRecepcionModal, #auditLogsModal, #adminUsersModal, #pendingUsersModal, #barcodeScannerModal, #adminBrandFilterModal').forEach(m => {
     m.classList.add('hidden');
   });
 
   // Limpiar filtros y volver a la galería principal de categorías (Admin)
+  currentAdminSedeFilter = 'ALL';
+  currentAdminIncludeZeroStock = false;
   currentAdminCategoryFilter = null;
   currentAdminSearchFilter = '';
+  currentAdminSelectedBrands = [];
   currentAdminPage = 1;
   const adminInput = document.getElementById('adminSearchInput');
   if (adminInput) adminInput.value = '';
@@ -1711,6 +2015,10 @@ function renderAdminView() {
 
   document.querySelectorAll('.admin-only').forEach(el => el.classList.remove('hidden'));
 
+  // Sincronizar estilos de pestañas de sede, switch de stock 0 y chips de marcas
+  updateAdminSedeTabsUI();
+  updateAdminBrandFilterUI();
+
   const tableHead = document.getElementById('adminInventoryTableHead');
   const tableBody = document.getElementById('adminInventoryTableBody');
   const tableContainer = document.getElementById('adminInventoryTableContainer');
@@ -1725,31 +2033,54 @@ function renderAdminView() {
   categoriesGrid.innerHTML = '';
 
   const t = (typeof translations !== 'undefined' && typeof currentLang !== 'undefined' && translations[currentLang]) ? translations[currentLang] : {};
+  const isSingleSede = currentAdminSedeFilter !== 'ALL';
+  const activeSedeName = isSingleSede ? (ADMIN_SEDE_NAMES[currentAdminSedeFilter] || `Sede ${currentAdminSedeFilter}`) : 'Todas las Sedes';
+  const activeSedeShort = isSingleSede ? (ADMIN_SEDE_SHORT[currentAdminSedeFilter] || `Sede ${currentAdminSedeFilter}`) : 'Todas';
+  const isBrandFilterActive = currentAdminSelectedBrands.length > 0;
 
-  // Modo Galería de Categorías
-  if (currentAdminSearchFilter === '' && currentAdminCategoryFilter === null) {
+  // Modo Galería de Categorías (solo cuando no hay búsqueda, ni categoría abierta, ni filtro por marcas activo)
+  if (currentAdminSearchFilter === '' && currentAdminCategoryFilter === null && !isBrandFilterActive) {
     tableContainer.classList.add('hidden');
     categoriesGrid.classList.remove('hidden');
     btnBack.classList.add('hidden');
     if (btnEditCurrentCat) btnEditCurrentCat.classList.add('hidden');
     if (globalToolbar) globalToolbar.classList.remove('hidden');
-    if (catalogTitle) catalogTitle.textContent = t.inv_title || 'Catálogo y Existencias';
+    if (catalogTitle) {
+      catalogTitle.textContent = isSingleSede
+        ? `Inventario en ${activeSedeName}`
+        : (t.inv_title || 'Catálogo y Existencias');
+    }
     if (activeCatBadge) {
-      activeCatBadge.classList.add('hidden');
-      activeCatBadge.innerHTML = '';
+      if (isSingleSede) {
+        activeCatBadge.classList.remove('hidden');
+        activeCatBadge.innerHTML = `<span class="material-symbols-outlined text-[15px]">store</span><span>${escapeHtmlSafe(activeSedeShort)}${currentAdminIncludeZeroStock ? ' · Incluye stock 0' : ' · Solo con stock'}</span>`;
+      } else {
+        activeCatBadge.classList.add('hidden');
+        activeCatBadge.innerHTML = '';
+      }
     }
     const adminSearchInput = document.getElementById('adminSearchInput');
     if (adminSearchInput) {
-      adminSearchInput.placeholder = t.search_placeholder || 'Buscar por SKU, producto o marca...';
+      adminSearchInput.placeholder = isSingleSede
+        ? `Buscar en ${activeSedeShort} por SKU, producto o marca...`
+        : (t.search_placeholder || 'Buscar por SKU, producto o marca...');
     }
     
-    // Contar productos por categoría
+    // Contar productos y unidades por categoría RESPETANDO la sede seleccionada
     const catCounts = {};
-    liveProducts.forEach(p => {
+    const catUnits = {};
+    const sedeFilteredProducts = (liveProducts || []).filter(p => doesProductMatchAdminSede(p));
+    sedeFilteredProducts.forEach(p => {
       const cid = p.categoria_id || 'uncategorized';
       if (!catCounts[cid]) catCounts[cid] = 0;
+      if (!catUnits[cid]) catUnits[cid] = 0;
       catCounts[cid]++;
+      catUnits[cid] += isSingleSede
+        ? (parseFloat(p.sedes?.[currentAdminSedeFilter]?.stock_actual) || 0)
+        : (parseFloat(p.total_stock) || 0);
     });
+
+    let renderedCategoryCards = 0;
 
     // Ordenar categorías poniendo 'Sin Categoría' (ID 12) al final antes del botón '+ Crear Categoría'
     if (liveCategories && liveCategories.length > 0) {
@@ -1762,36 +2093,67 @@ function renderAdminView() {
 
       orderedCats.forEach(cat => {
         const count = (catCounts[cat.id] || 0) + (Number(cat.id) === 12 ? (catCounts['uncategorized'] || 0) : 0);
+        const units = (catUnits[cat.id] || 0) + (Number(cat.id) === 12 ? (catUnits['uncategorized'] || 0) : 0);
+
+        // Cuando filtramos una sede específica (sin incluir stock 0), mostrar solo categorías que realmente tienen stock en esa sede
+        if (isSingleSede && !currentAdminIncludeZeroStock && count === 0) {
+          return;
+        }
+
+        const suffix = isSingleSede
+          ? `${t.product_count_suffix || 'producto(s)'} · ${Number(units.toFixed(2)).toLocaleString()} un.`
+          : (t.product_count_suffix || 'producto(s)');
+
         categoriesGrid.innerHTML += renderCategoryCardHtml(
           cat, 
           count, 
           `filterAdminCategory(${cat.id})`, 
-          t.product_count_suffix || 'producto(s)'
+          suffix
         );
+        renderedCategoryCards++;
       });
     }
     
     // Fallback solo si no existiera categoría 12 en la base de datos y hubiera productos sin categoría
     const hasSinCatRow = (liveCategories || []).some(c => Number(c.id) === 12 || ['sin categoría', 'sin categoria'].includes((c.nombre || '').trim().toLowerCase()));
     if (!hasSinCatRow && catCounts['uncategorized'] > 0) {
+      const units = catUnits['uncategorized'] || 0;
+      const suffix = isSingleSede
+        ? `${t.product_count_suffix || 'producto(s)'} · ${Number(units.toFixed(2)).toLocaleString()} un.`
+        : (t.product_count_suffix || 'producto(s)');
       categoriesGrid.innerHTML += renderCategoryCardHtml(
         { id: 'uncategorized', nombre: t.uncategorized || 'Sin Categoría' },
         catCounts['uncategorized'],
         `filterAdminCategory('uncategorized')`,
-        t.product_count_suffix || 'producto(s)'
+        suffix
       );
+      renderedCategoryCards++;
     }
 
-    // Tarjeta interactiva para que el Administrador cree nuevas categorías con imagen de perfil
-    categoriesGrid.innerHTML += `
-      <div onclick="promptCreateCategory()" class="cursor-pointer group relative overflow-hidden rounded-xl bg-surface-container-low/50 hover:bg-primary/10 border-2 border-dashed border-primary/50 hover:border-primary transition-all duration-200 flex flex-col items-center justify-center p-5 min-h-[160px] text-center gap-2">
-        <div class="w-12 h-12 rounded-full bg-primary/15 border border-primary/40 flex items-center justify-center text-primary group-hover:scale-110 transition-transform">
-          <span class="material-symbols-outlined text-2xl">create_new_folder</span>
+    if (isSingleSede && renderedCategoryCards === 0) {
+      categoriesGrid.innerHTML += `
+        <div class="col-span-full p-8 rounded-xl bg-surface-container-low border border-outline-variant/40 text-center space-y-3">
+          <span class="material-symbols-outlined text-4xl text-outline">inventory_2</span>
+          <div class="font-headline font-bold text-sm text-on-surface">No hay productos con stock mayor a 0 en ${escapeHtmlSafe(activeSedeName)}</div>
+          <button type="button" onclick="toggleAdminIncludeZeroStock(true)" class="px-4 py-2 rounded-lg bg-primary hover:bg-emerald-500 text-on-primary font-mono text-xs font-bold shadow-sm transition-colors">
+            Mostrar productos con stock en 0 en ${escapeHtmlSafe(activeSedeShort)}
+          </button>
         </div>
-        <h4 class="font-headline font-bold text-xs sm:text-sm text-primary" data-i18n="btn_create_new_category">+ Crear Categoría</h4>
-        <span class="hidden text-[10px] font-mono text-outline"></span>
-      </div>
-    `;
+      `;
+    }
+
+    // Tarjeta interactiva para que el Administrador cree nuevas categorías con imagen de perfil (visible en vista global)
+    if (!isSingleSede) {
+      categoriesGrid.innerHTML += `
+        <div onclick="promptCreateCategory()" class="cursor-pointer group relative overflow-hidden rounded-xl bg-surface-container-low/50 hover:bg-primary/10 border-2 border-dashed border-primary/50 hover:border-primary transition-all duration-200 flex flex-col items-center justify-center p-5 min-h-[160px] text-center gap-2">
+          <div class="w-12 h-12 rounded-full bg-primary/15 border border-primary/40 flex items-center justify-center text-primary group-hover:scale-110 transition-transform">
+            <span class="material-symbols-outlined text-2xl">create_new_folder</span>
+          </div>
+          <h4 class="font-headline font-bold text-xs sm:text-sm text-primary" data-i18n="btn_create_new_category">+ Crear Categoría</h4>
+          <span class="hidden text-[10px] font-mono text-outline"></span>
+        </div>
+      `;
+    }
     
     // En modo galería de categorías no mostramos la barra de paginación de la tabla
     const paginationContainer = document.getElementById('adminPaginationContainer');
@@ -1800,23 +2162,38 @@ function renderAdminView() {
     return;
   }
 
-  // Modo Tabla de Productos
+  // Modo Tabla de Productos (Categoría abierta, Búsqueda o Filtro Multi-Marca)
   tableContainer.classList.remove('hidden');
   categoriesGrid.classList.add('hidden');
   // Esconder los botones de administración global arriba cuando el usuario está dentro de una categoría o buscando productos
   if (globalToolbar) globalToolbar.classList.add('hidden');
-  
-  if (currentAdminCategoryFilter !== null) {
-    btnBack.classList.remove('hidden');
+  btnBack.classList.remove('hidden');
+
+  if (isBrandFilterActive && currentAdminCategoryFilter === null) {
+    if (btnEditCurrentCat) btnEditCurrentCat.classList.add('hidden');
+    if (catalogTitle) {
+      catalogTitle.textContent = isSingleSede
+        ? `Productos por Marca en ${activeSedeShort} (${currentAdminSelectedBrands.length})`
+        : `Productos por Marca (${currentAdminSelectedBrands.length} seleccionada${currentAdminSelectedBrands.length > 1 ? 's' : ''})`;
+    }
+    if (activeCatBadge) {
+      activeCatBadge.classList.remove('hidden');
+      activeCatBadge.innerHTML = `<span class="material-symbols-outlined text-[15px]">sell</span><span>Dividido por Marca · Todas las categorías</span>`;
+    }
+  } else if (currentAdminCategoryFilter !== null) {
     const activeCatObj = (liveCategories || []).find(c => Number(c.id) === Number(currentAdminCategoryFilter));
     const catNameStr = activeCatObj ? activeCatObj.nombre : (currentAdminCategoryFilter === 'uncategorized' ? 'Sin Categoría' : 'Categoría');
 
     if (catalogTitle) {
-      catalogTitle.textContent = `Categoría: ${catNameStr}`;
+      catalogTitle.textContent = isSingleSede
+        ? `${catNameStr} — ${activeSedeShort}`
+        : `Categoría: ${catNameStr}`;
     }
     if (activeCatBadge) {
       activeCatBadge.classList.remove('hidden');
-      activeCatBadge.innerHTML = `<span class="material-symbols-outlined text-[15px]">folder_open</span><span>Modo Búsqueda en "${catNameStr}"</span>`;
+      activeCatBadge.innerHTML = isBrandFilterActive
+        ? `<span class="material-symbols-outlined text-[15px]">sell</span><span>"${escapeHtmlSafe(catNameStr)}" · Filtrado por ${currentAdminSelectedBrands.length} marca(s)</span>`
+        : `<span class="material-symbols-outlined text-[15px]">folder_open</span><span>Modo Búsqueda en "${escapeHtmlSafe(catNameStr)}"</span>`;
     }
     const adminSearchInput = document.getElementById('adminSearchInput');
     if (adminSearchInput) {
@@ -1831,48 +2208,45 @@ function renderAdminView() {
       }
     }
   } else {
-    // Búsqueda general desde el panel principal: mostrar también la flecha hacia atrás para volver al instante sin borrar texto
-    btnBack.classList.remove('hidden');
     if (btnEditCurrentCat) btnEditCurrentCat.classList.add('hidden');
-    if (catalogTitle) catalogTitle.textContent = 'Resultados de Búsqueda General';
+    if (catalogTitle) {
+      catalogTitle.textContent = isSingleSede
+        ? `Resultados en ${activeSedeName}`
+        : 'Resultados de Búsqueda General';
+    }
     if (activeCatBadge) {
       activeCatBadge.classList.remove('hidden');
-      activeCatBadge.innerHTML = `<span class="material-symbols-outlined text-[15px]">search</span><span>Buscando en todo el catálogo</span>`;
+      activeCatBadge.innerHTML = `<span class="material-symbols-outlined text-[15px]">search</span><span>${isSingleSede ? `Buscando en ${escapeHtmlSafe(activeSedeShort)}` : 'Buscando en todo el catálogo'}</span>`;
     }
   }
 
   let filteredProducts = (liveProducts || []).filter(p => {
+    if (!doesProductMatchAdminSede(p)) return false;
+
     const q = currentAdminSearchFilter;
     const n = (p.nombre || '').toLowerCase();
     const s = (p.codigo_sku || '').toLowerCase();
     const c = (p.categoria_nombre || '').toLowerCase();
-    const matchesSearch = q === '' || n.includes(q) || s.includes(q) || c.includes(q);
+    const m = (p.marca || '').toLowerCase();
+    const matchesSearch = q === '' || n.includes(q) || s.includes(q) || c.includes(q) || m.includes(q);
+    if (!matchesSearch) return false;
+
+    if (isBrandFilterActive) {
+      const bKey = getProductBrandKey(p);
+      if (!currentAdminSelectedBrands.includes(bKey)) return false;
+    }
     
     if (currentAdminCategoryFilter !== null) {
-      if (currentAdminCategoryFilter === 'uncategorized') return !p.categoria_id && matchesSearch;
+      if (currentAdminCategoryFilter === 'uncategorized') return !p.categoria_id;
       if (Number(currentAdminCategoryFilter) === 12) {
-        return (Number(p.categoria_id) === 12 || !p.categoria_id) && matchesSearch;
+        return Number(p.categoria_id) === 12 || !p.categoria_id;
       }
-      return Number(p.categoria_id) === Number(currentAdminCategoryFilter) && matchesSearch;
+      return Number(p.categoria_id) === Number(currentAdminCategoryFilter);
     }
-    return matchesSearch;
+    return true;
   });
 
   const paginationContainer = document.getElementById('adminPaginationContainer');
-
-  if (filteredProducts.length === 0) {
-    tableBody.innerHTML = `<tr><td colspan="8" class="p-4 text-center text-outline">No hay productos que coincidan con los filtros.</td></tr>`;
-    if (paginationContainer) paginationContainer.innerHTML = '';
-    return;
-  }
-
-  const alertIcon = `<span class="material-symbols-outlined text-[12px] text-error align-middle" title="Stock bajo o agotado">warning</span>`;
-
-  const totalMatches = filteredProducts.length;
-  const totalPages = Math.ceil(totalMatches / adminPageSize) || 1;
-  currentAdminPage = Math.max(1, Math.min(currentAdminPage, totalPages));
-  const startIndex = (currentAdminPage - 1) * adminPageSize;
-  const paginatedProducts = filteredProducts.slice(startIndex, startIndex + adminPageSize);
 
   if (currentAdminSedeFilter === 'ALL') {
     tableHead.innerHTML = `
@@ -1887,8 +2261,105 @@ function renderAdminView() {
         <th class="py-3 px-4 text-right">${t.th_actions || t.th_action || 'Acción'}</th>
       </tr>
     `;
+  } else {
+    tableHead.innerHTML = `
+      <tr class="bg-surface-container-lowest border-b border-outline-variant/40 font-mono text-[11px] uppercase tracking-wider text-outline">
+        <th class="py-3 px-4">${t.th_sku_product || 'SKU / Producto'}</th>
+        <th class="py-3 px-4">${t.th_unit || 'Unidad'}</th>
+        <th class="py-3 px-4">${t.th_branch_price || 'Precio Venta Sede'}</th>
+        <th class="py-3 px-4">Stock en ${escapeHtmlSafe(activeSedeShort)}</th>
+        <th class="py-3 px-4 text-right">${t.th_actions || t.th_action || 'Acción'}</th>
+      </tr>
+    `;
+  }
 
-    paginatedProducts.forEach(p => {
+  if (filteredProducts.length === 0) {
+    const emptyColSpan = isSingleSede ? 5 : 8;
+    const zeroHintHtml = (isSingleSede && !currentAdminIncludeZeroStock)
+      ? `<div class="mt-2"><button type="button" onclick="toggleAdminIncludeZeroStock(true)" class="px-3 py-1.5 rounded-lg bg-primary/15 hover:bg-primary text-primary hover:text-on-primary border border-primary/40 font-mono text-xs font-bold transition-colors">Incluir productos con stock en 0 en ${escapeHtmlSafe(activeSedeShort)}</button></div>`
+      : '';
+    tableBody.innerHTML = `<tr><td colspan="${emptyColSpan}" class="p-6 text-center text-outline">No hay productos que coincidan con los filtros seleccionados.${zeroHintHtml}</td></tr>`;
+    if (paginationContainer) paginationContainer.innerHTML = '';
+    return;
+  }
+
+  // Si el filtro por marcas está activo, ordenar por Marca primero para mantener bloques limpios y separados
+  const brandTotalsMap = {};
+  if (isBrandFilterActive) {
+    filteredProducts.sort((a, b) => {
+      const ba = getProductBrandKey(a);
+      const bb = getProductBrandKey(b);
+      if (ba !== bb) {
+        if (ba === NO_BRAND_KEY) return 1;
+        if (bb === NO_BRAND_KEY) return -1;
+        return ba.localeCompare(bb, 'es');
+      }
+      return (a.nombre || '').localeCompare(b.nombre || '', 'es');
+    });
+
+    // Calcular totales exactos por marca y por sede sobre TODO el resultado filtrado
+    filteredProducts.forEach(p => {
+      const bKey = getProductBrandKey(p);
+      if (!brandTotalsMap[bKey]) {
+        brandTotalsMap[bKey] = { count: 0, s1: 0, s2: 0, s3: 0, s4: 0, total: 0 };
+      }
+      const bt = brandTotalsMap[bKey];
+      bt.count += 1;
+      bt.s1 += parseFloat(p.sedes?.[1]?.stock_actual) || 0;
+      bt.s2 += parseFloat(p.sedes?.[2]?.stock_actual) || 0;
+      bt.s3 += parseFloat(p.sedes?.[3]?.stock_actual) || 0;
+      bt.s4 += parseFloat(p.sedes?.[4]?.stock_actual) || 0;
+      bt.total += parseFloat(p.total_stock) || 0;
+    });
+  }
+
+  const alertIcon = `<span class="material-symbols-outlined text-[12px] text-error align-middle" title="Stock bajo o agotado">warning</span>`;
+
+  const totalMatches = filteredProducts.length;
+  const effectivePageSize = isBrandFilterActive
+    ? (totalMatches <= 400 ? Math.max(totalMatches, adminPageSize) : 100)
+    : adminPageSize;
+  const totalPages = Math.ceil(totalMatches / effectivePageSize) || 1;
+  currentAdminPage = Math.max(1, Math.min(currentAdminPage, totalPages));
+  const startIndex = (currentAdminPage - 1) * effectivePageSize;
+  const paginatedProducts = filteredProducts.slice(startIndex, startIndex + effectivePageSize);
+
+  const renderBrandHeaderRow = (bKey, colSpan) => {
+    const bt = brandTotalsMap[bKey] || { count: 0, s1: 0, s2: 0, s3: 0, s4: 0, total: 0 };
+    const brandTitle = escapeHtmlSafe(getBrandDisplayLabel(bKey));
+    const sedeNum = Number(currentAdminSedeFilter);
+    const sedeBreakdownHtml = isSingleSede
+      ? (() => {
+          const sQty = sedeNum === 1 ? bt.s1 : sedeNum === 2 ? bt.s2 : sedeNum === 3 ? bt.s3 : bt.s4;
+          return `<span class="px-2.5 py-0.5 rounded bg-primary/15 text-primary border border-primary/40 font-mono text-[11px] font-bold">Total en ${escapeHtmlSafe(activeSedeShort)}: ${Number(sQty.toFixed(2)).toLocaleString()} un.</span>`;
+        })()
+      : `<div class="flex items-center gap-1.5 flex-wrap font-mono text-[10px]">
+           <span class="px-2 py-0.5 rounded bg-surface-container border border-outline-variant/30 text-primary font-bold">EP: ${Number(bt.s1.toFixed(2)).toLocaleString()}</span>
+           <span class="px-2 py-0.5 rounded bg-surface-container border border-outline-variant/30 text-secondary font-bold">EP1: ${Number(bt.s2.toFixed(2)).toLocaleString()}</span>
+           <span class="px-2 py-0.5 rounded bg-surface-container border border-outline-variant/30 text-on-surface font-bold">EP3: ${Number(bt.s3.toFixed(2)).toLocaleString()}</span>
+           <span class="px-2 py-0.5 rounded bg-surface-container border border-outline-variant/30 text-on-surface font-bold">EP6: ${Number(bt.s4.toFixed(2)).toLocaleString()}</span>
+           <span class="px-2 py-0.5 rounded bg-primary text-on-primary font-bold">Total: ${Number(bt.total.toFixed(2)).toLocaleString()}</span>
+         </div>`;
+
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td colspan="${colSpan}" class="bg-primary/10 dark:bg-surface-container-low py-2.5 px-4 border-y-2 border-primary/40">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <span class="material-symbols-outlined text-primary text-base">sell</span>
+            <span class="font-headline font-bold text-xs sm:text-sm text-on-surface uppercase tracking-wider">${brandTitle}</span>
+            <span class="px-2 py-0.5 rounded-full bg-surface-container text-primary border border-primary/30 font-mono text-[10px] font-bold">${bt.count} producto(s)</span>
+          </div>
+          ${sedeBreakdownHtml}
+        </div>
+      </td>
+    `;
+    return tr;
+  };
+
+  if (currentAdminSedeFilter === 'ALL') {
+
+    const renderAllSedesRow = (p) => {
       const renderBranchCell = (sedeId, activeColorClass) => {
         const sObj = p.sedes[sedeId] || { stock_actual: 0, stock_minimo: 0, disponible: true };
         const sVal = sObj.stock_actual || 0;
@@ -1901,17 +2372,24 @@ function renderAdminView() {
         return `<td class="py-3 px-4 font-mono ${sVal > 0 ? activeColorClass : 'text-error'}">${showAlert ? alertIcon : ''} ${sVal}</td>`;
       };
 
+      const marcaBadge = p.marca
+        ? `<span class="px-1.5 py-0.2 rounded bg-primary/15 text-primary border border-primary/30 font-mono text-[9px] font-bold uppercase">${escapeHtmlSafe(p.marca)}</span>`
+        : '';
+
       const row = document.createElement('tr');
       row.className = 'hover:bg-surface-container-high/50 transition-colors';
       row.innerHTML = `
         <td class="py-3 px-4">
-          <div class="flex flex-col">
-            <span class="font-semibold text-on-surface">${p.nombre}</span>
-            <span class="font-mono text-[10px] text-primary font-bold">SKU: ${p.codigo_sku}</span>
-            ${p.categoria_nombre ? `<span class="text-[10px] text-outline uppercase tracking-wider">${p.categoria_nombre}</span>` : ''}
+          <div class="flex flex-col gap-0.5">
+            <span class="font-semibold text-on-surface">${escapeHtmlSafe(p.nombre)}</span>
+            <div class="flex items-center gap-1.5 flex-wrap">
+              <span class="font-mono text-[10px] text-primary font-bold">SKU: ${escapeHtmlSafe(p.codigo_sku)}</span>
+              ${marcaBadge}
+              ${p.categoria_nombre ? `<span class="text-[10px] text-outline uppercase tracking-wider">· ${escapeHtmlSafe(p.categoria_nombre)}</span>` : ''}
+            </div>
           </div>
         </td>
-        <td class="py-3 px-4 font-mono text-outline">${p.unidad_medida}</td>
+        <td class="py-3 px-4 font-mono text-outline">${escapeHtmlSafe(p.unidad_medida)}</td>
         ${renderBranchCell(1, 'text-primary font-bold')}
         ${renderBranchCell(2, 'text-secondary font-bold')}
         ${renderBranchCell(3, 'text-on-surface font-bold')}
@@ -1923,7 +2401,7 @@ function renderAdminView() {
               <span class="material-symbols-outlined text-sm align-middle">swap_horiz</span>
               <span class="hidden xl:inline">Sede</span>
             </button>
-            <button type="button" onclick="openEditProductModal(${p.id})" class="px-2 py-1 bg-surface-container hover:bg-surface-container-high text-primary font-mono text-[10px] font-bold rounded border border-primary/40 shadow-sm transition-colors flex items-center gap-1" title="Cambiar de Categoría, precios, disponibilidad por sede o editar producto">
+            <button type="button" onclick="openEditProductModal(${p.id})" class="px-2 py-1 bg-surface-container hover:bg-surface-container-high text-primary font-mono text-[10px] font-bold rounded border border-primary/40 shadow-sm transition-colors flex items-center gap-1" title="Cambiar de Categoría, marca, precios, disponibilidad por sede o editar producto">
               <span class="material-symbols-outlined text-sm align-middle">edit</span>
               <span class="hidden xl:inline">Categoría / Editar</span>
             </button>
@@ -1933,79 +2411,103 @@ function renderAdminView() {
           </div>
         </td>
       `;
-      tableBody.appendChild(row);
-    });
+      return row;
+    };
+
+    if (isBrandFilterActive) {
+      let lastBrandKey = null;
+      paginatedProducts.forEach(p => {
+        const bKey = getProductBrandKey(p);
+        if (bKey !== lastBrandKey) {
+          tableBody.appendChild(renderBrandHeaderRow(bKey, 8));
+          lastBrandKey = bKey;
+        }
+        tableBody.appendChild(renderAllSedesRow(p));
+      });
+    } else {
+      paginatedProducts.forEach(p => tableBody.appendChild(renderAllSedesRow(p)));
+    }
 
   } else {
-    tableHead.innerHTML = `
-      <tr class="bg-surface-container-lowest border-b border-outline-variant/40 font-mono text-[11px] uppercase tracking-wider text-outline">
-        <th class="py-3 px-4">${t.th_sku_product || 'SKU / Producto'}</th>
-        <th class="py-3 px-4">${t.th_unit || 'Unidad'}</th>
-        <th class="py-3 px-4">${t.th_branch_price || 'Precio Venta Sede'}</th>
-        <th class="py-3 px-4">${t.th_branch_stock || 'Stock en Sede'}</th>
-        <th class="py-3 px-4 text-right">${t.th_actions || t.th_action || 'Acción'}</th>
-      </tr>
-    `;
+    const renderSingleSedeRow = (p) => {
+      const sedeInfo = p.sedes[currentAdminSedeFilter] || { stock_actual: 0, stock_minimo: 0, precio_venta: 0, disponible: true };
+      const s_actual = sedeInfo.stock_actual;
+      const s_min = sedeInfo.stock_minimo;
+      const precio = sedeInfo.precio_venta;
+      const disp = sedeInfo.disponible !== false;
+      const stockCellHtml = (!disp && s_actual <= 0)
+        ? `<span class="px-2 py-0.5 rounded bg-surface-container-low border border-outline-variant/30 text-outline text-[11px]" title="Esta sede no maneja este producto">No maneja en esta sede</span>`
+        : `${(disp && s_actual <= s_min) ? alertIcon : ''} ${s_actual}`;
 
-    const grouped = paginatedProducts.reduce((acc, p) => {
-      const cat = p.categoria_nombre || 'Sin Categoría';
-      if (!acc[cat]) acc[cat] = [];
-      acc[cat].push(p);
-      return acc;
-    }, {});
+      const marcaBadge = p.marca
+        ? `<span class="px-1.5 py-0.2 rounded bg-primary/15 text-primary border border-primary/30 font-mono text-[9px] font-bold uppercase">${escapeHtmlSafe(p.marca)}</span>`
+        : '';
 
-    Object.keys(grouped).forEach(cat => {
-      const catRow = document.createElement('tr');
-      catRow.innerHTML = `<td colspan="5" class="bg-surface-container-low py-2 px-4 font-headline font-bold text-primary text-xs uppercase tracking-widest border-b border-outline-variant/30">${cat}</td>`;
-      tableBody.appendChild(catRow);
-
-      const itemsInCat = grouped[cat];
-
-      itemsInCat.forEach(p => {
-        const sedeInfo = p.sedes[currentAdminSedeFilter] || { stock_actual: 0, stock_minimo: 0, precio_venta: 0, disponible: true };
-        const s_actual = sedeInfo.stock_actual;
-        const s_min = sedeInfo.stock_minimo;
-        const precio = sedeInfo.precio_venta;
-        const disp = sedeInfo.disponible !== false;
-        const stockCellHtml = (!disp && s_actual <= 0)
-          ? `<span class="px-2 py-0.5 rounded bg-surface-container-low border border-outline-variant/30 text-outline text-[11px]" title="Esta sede no maneja este producto">No maneja en esta sede</span>`
-          : `${(disp && s_actual <= s_min) ? alertIcon : ''} ${s_actual}`;
-
-        const row = document.createElement('tr');
-        row.className = 'hover:bg-surface-container-high/50 transition-colors';
-        row.innerHTML = `
-          <td class="py-3 px-4">
-            <div class="flex flex-col">
-              <span class="font-semibold text-on-surface">${p.nombre}</span>
-              <span class="font-mono text-[10px] text-primary font-bold">SKU: ${p.codigo_sku}</span>
+      const row = document.createElement('tr');
+      row.className = 'hover:bg-surface-container-high/50 transition-colors';
+      row.innerHTML = `
+        <td class="py-3 px-4">
+          <div class="flex flex-col gap-0.5">
+            <span class="font-semibold text-on-surface">${escapeHtmlSafe(p.nombre)}</span>
+            <div class="flex items-center gap-1.5 flex-wrap">
+              <span class="font-mono text-[10px] text-primary font-bold">SKU: ${escapeHtmlSafe(p.codigo_sku)}</span>
+              ${marcaBadge}
+              ${p.categoria_nombre ? `<span class="text-[10px] text-outline uppercase tracking-wider">· ${escapeHtmlSafe(p.categoria_nombre)}</span>` : ''}
             </div>
-          </td>
-          <td class="py-3 px-4 font-mono text-outline">${p.unidad_medida}</td>
-          <td class="py-3 px-4 font-mono text-secondary font-bold">$${precio.toLocaleString()}</td>
-          <td class="py-3 px-4 font-mono ${(!disp && s_actual <= 0) ? 'text-outline' : (s_actual > 0 ? 'text-primary font-bold' : 'text-error')}">${stockCellHtml}</td>
-          <td class="py-3 px-4 text-right">
-            <div class="flex items-center justify-end gap-1.5">
-              <button type="button" onclick="openTransferForProduct(${p.id}, '${p.codigo_sku}')" class="px-2 py-1 bg-secondary text-on-secondary hover:bg-yellow-400 font-mono text-[10px] font-bold rounded shadow-sm transition-colors flex items-center gap-1" title="Trasladar stock de una sede a otra">
-                <span class="material-symbols-outlined text-sm align-middle">swap_horiz</span>
-                <span class="hidden xl:inline">Sede</span>
-              </button>
-              <button type="button" onclick="openEditProductModal(${p.id})" class="px-2 py-1 bg-surface-container hover:bg-surface-container-high text-primary font-mono text-[10px] font-bold rounded border border-primary/40 shadow-sm transition-colors flex items-center gap-1" title="Cambiar de Categoría, precios, disponibilidad por sede o editar producto">
-                <span class="material-symbols-outlined text-sm align-middle">edit</span>
-                <span class="hidden xl:inline">Categoría / Editar</span>
-              </button>
-              <button type="button" onclick="openDeleteProductModal(${p.id})" class="px-2 py-1 bg-surface-container hover:bg-error/20 hover:text-error text-error font-mono text-[10px] font-bold rounded border border-outline-variant/40 shadow-sm transition-colors" title="${t.btn_delete || 'Eliminar Producto'}">
-                <span class="material-symbols-outlined text-sm align-middle">delete</span>
-              </button>
-            </div>
-          </td>
-        `;
-        tableBody.appendChild(row);
+          </div>
+        </td>
+        <td class="py-3 px-4 font-mono text-outline">${escapeHtmlSafe(p.unidad_medida)}</td>
+        <td class="py-3 px-4 font-mono text-secondary font-bold">$${precio.toLocaleString()}</td>
+        <td class="py-3 px-4 font-mono ${(!disp && s_actual <= 0) ? 'text-outline' : (s_actual > 0 ? 'text-primary font-bold' : 'text-error')}">${stockCellHtml}</td>
+        <td class="py-3 px-4 text-right">
+          <div class="flex items-center justify-end gap-1.5">
+            <button type="button" onclick="openTransferForProduct(${p.id}, '${p.codigo_sku}')" class="px-2 py-1 bg-secondary text-on-secondary hover:bg-yellow-400 font-mono text-[10px] font-bold rounded shadow-sm transition-colors flex items-center gap-1" title="Trasladar stock de una sede a otra">
+              <span class="material-symbols-outlined text-sm align-middle">swap_horiz</span>
+              <span class="hidden xl:inline">Sede</span>
+            </button>
+            <button type="button" onclick="openEditProductModal(${p.id})" class="px-2 py-1 bg-surface-container hover:bg-surface-container-high text-primary font-mono text-[10px] font-bold rounded border border-primary/40 shadow-sm transition-colors flex items-center gap-1" title="Cambiar de Categoría, marca, precios, disponibilidad por sede o editar producto">
+              <span class="material-symbols-outlined text-sm align-middle">edit</span>
+              <span class="hidden xl:inline">Categoría / Editar</span>
+            </button>
+            <button type="button" onclick="openDeleteProductModal(${p.id})" class="px-2 py-1 bg-surface-container hover:bg-error/20 hover:text-error text-error font-mono text-[10px] font-bold rounded border border-outline-variant/40 shadow-sm transition-colors" title="${t.btn_delete || 'Eliminar Producto'}">
+              <span class="material-symbols-outlined text-sm align-middle">delete</span>
+            </button>
+          </div>
+        </td>
+      `;
+      return row;
+    };
+
+    if (isBrandFilterActive) {
+      let lastBrandKey = null;
+      paginatedProducts.forEach(p => {
+        const bKey = getProductBrandKey(p);
+        if (bKey !== lastBrandKey) {
+          tableBody.appendChild(renderBrandHeaderRow(bKey, 5));
+          lastBrandKey = bKey;
+        }
+        tableBody.appendChild(renderSingleSedeRow(p));
       });
-    });
+    } else {
+      const grouped = paginatedProducts.reduce((acc, p) => {
+        const cat = p.categoria_nombre || 'Sin Categoría';
+        if (!acc[cat]) acc[cat] = [];
+        acc[cat].push(p);
+        return acc;
+      }, {});
+
+      Object.keys(grouped).forEach(cat => {
+        const catRow = document.createElement('tr');
+        catRow.innerHTML = `<td colspan="5" class="bg-surface-container-low py-2 px-4 font-headline font-bold text-primary text-xs uppercase tracking-widest border-b border-outline-variant/30">${escapeHtmlSafe(cat)}</td>`;
+        tableBody.appendChild(catRow);
+
+        grouped[cat].forEach(p => tableBody.appendChild(renderSingleSedeRow(p)));
+      });
+    }
   }
 
   // Renderizar la barra de paginación completa
-  renderPaginationControls('adminPaginationContainer', currentAdminPage, totalMatches, adminPageSize, 'goToAdminPage');
+  renderPaginationControls('adminPaginationContainer', currentAdminPage, totalMatches, effectivePageSize, 'goToAdminPage');
 }
 
 // --- VISTA 2: ENCARGADO DE SEDE ---
@@ -2797,6 +3299,7 @@ async function handleCreateProductSubmit(e) {
   const name = document.getElementById('newProdName').value.trim();
   const unit = document.getElementById('newProdUnit').value;
   const desc = document.getElementById('newProdDesc').value.trim();
+  const marca = document.getElementById('newProdMarca')?.value.trim() || null;
   const categoryId = document.getElementById('newProdCategory').value;
 
   const sedesData = [1, 2, 3, 4].map(sede_id => {
@@ -2828,6 +3331,7 @@ async function handleCreateProductSubmit(e) {
         descripcion: desc,
         categoria_id: categoryId ? parseInt(categoryId) : null,
         unidad_medida: unit,
+        marca,
         imagen_url,
         sedesData
       })
@@ -4629,6 +5133,8 @@ window.deleteUserAdmin = async function(userId, username) {
     });
     const data = await res.json();
     if (res.ok && data.success) {
+      adminUsersCache = (adminUsersCache || []).filter((u) => Number(u.id) !== Number(userId));
+      renderAdminUsersTable(adminUsersCache);
       showToast(data.message || `Usuario @${username} eliminado del sistema.`, 'success');
       await loadAdminUsers();
       if (typeof loadPendingUsers === 'function') loadPendingUsers();
@@ -4836,6 +5342,10 @@ window.restoreLatestBackup = async function() {
 };
 
 window.syncWithNeon = async function() {
+  if (window.isCloudMode) {
+    showToast('✅ El sistema ya guarda todos los cambios directamente en la nube en tiempo real.', 'success');
+    return;
+  }
   if (!confirm('¿Deseas sincronizar los datos actuales con la nube?')) return;
   try {
     showToast('Sincronizando con Neon Cloud...', 'info');

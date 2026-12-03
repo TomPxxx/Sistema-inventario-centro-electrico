@@ -170,7 +170,7 @@ export const deleteCategory = async (req, res) => {
 export const createProduct = async (req, res) => {
   const client = await pool.connect();
   try {
-    const { codigo_sku, nombre, descripcion, categoria_id, unidad_medida, sedesData, imagen_url } = req.body;
+    const { codigo_sku, nombre, descripcion, categoria_id, unidad_medida, sedesData, imagen_url, marca } = req.body;
     if (!codigo_sku || !nombre) return res.status(400).json({ success: false, message: 'SKU y nombre requeridos.' });
 
     const cleanSku = codigo_sku.trim().toUpperCase();
@@ -180,9 +180,9 @@ export const createProduct = async (req, res) => {
     await client.query('BEGIN');
 
     const prodResult = await client.query(
-      `INSERT INTO productos (codigo_sku, nombre, descripcion, categoria_id, unidad_medida, imagen_url, activo)
-       VALUES ($1, $2, $3, $4, $5, $6, TRUE) RETURNING id`,
-      [cleanSku, nombre.trim(), descripcion ? descripcion.trim() : null, categoria_id || null, unidad_medida || 'UNIDAD', imagen_url || null]
+      `INSERT INTO productos (codigo_sku, nombre, descripcion, categoria_id, unidad_medida, marca, imagen_url, activo)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE) RETURNING id`,
+      [cleanSku, nombre.trim(), descripcion ? descripcion.trim() : null, categoria_id || null, unidad_medida || 'UNIDAD', marca ? marca.trim() : null, imagen_url || null]
     );
     const productId = prodResult.rows[0].id;
 
@@ -215,6 +215,9 @@ export const createProduct = async (req, res) => {
     await client.query('COMMIT');
     if (req.user) {
       await AuditRepository.logAction(req.user.id, req.user.username, 'CREAR_PRODUCTO', `Creó el producto ${cleanSku} - ${nombre}`, req.ip);
+    }
+    if (req.app.get('io')) {
+      req.app.get('io').emit('stock_actualizado', { type: 'PRODUCTO_CREADO', productId });
     }
     return res.status(201).json({ success: true, message: 'Producto creado exitosamente.', productId });
 
@@ -452,6 +455,9 @@ export const deleteProduct = async (req, res) => {
     if (!success) return res.status(404).json({ success: false, message: 'Producto no encontrado.' });
     if (req.user) {
       await AuditRepository.logAction(req.user.id, req.user.username, 'ELIMINAR_PRODUCTO', `Desactivó el producto ID ${req.params.id}`, req.ip);
+    }
+    if (req.app.get('io')) {
+      req.app.get('io').emit('stock_actualizado', { type: 'PRODUCTO_ELIMINADO', productId: req.params.id });
     }
     return res.status(200).json({ success: true, message: 'Producto desactivado.' });
   } catch (error) {

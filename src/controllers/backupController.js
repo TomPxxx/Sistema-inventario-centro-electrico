@@ -75,6 +75,14 @@ export const syncToNeon = async (req, res) => {
   let neonClient = null;
   try {
     const neonUrl = config.db.neonConnectionString;
+    const isAlreadyNeon = Boolean(process.env.RENDER || (config.db.connectionString && config.db.connectionString.includes('neon.tech')));
+    if (isAlreadyNeon && (!neonUrl || neonUrl === config.db.connectionString)) {
+      return res.status(200).json({
+        success: true,
+        alreadyOnCloud: true,
+        message: 'El sistema ya opera conectado directamente a la nube (Neon). Todos los cambios se guardan automáticamente en tiempo real.'
+      });
+    }
     if (!neonUrl) {
       return res.status(400).json({ 
         success: false, 

@@ -3,7 +3,7 @@ import { pool } from '../config/db.js';
 class InventoryRepository {
   async getProducts() {
     const { rows } = await pool.query(
-      `SELECT p.id, p.codigo_sku, p.nombre, p.descripcion, p.categoria_id, c.nombre as categoria_nombre, p.unidad_medida, p.imagen_url, p.activo, p.created_at 
+      `SELECT p.id, p.codigo_sku, p.nombre, p.descripcion, p.categoria_id, c.nombre as categoria_nombre, p.unidad_medida, p.marca, p.imagen_url, p.activo, p.created_at 
        FROM productos p
        LEFT JOIN categorias c ON p.categoria_id = c.id
        WHERE p.activo = TRUE 
